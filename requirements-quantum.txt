@@ -1,0 +1,5 @@
+# Optional hardware/cloud quantum SDK adapters
+qiskit>=1.1.0
+qiskit-aer>=0.14.0
+dimod>=0.12.14
+dwave-neal>=0.6.0

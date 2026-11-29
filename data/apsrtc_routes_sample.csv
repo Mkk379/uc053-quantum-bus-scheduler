@@ -1,0 +1,8 @@
+id,name,depot,stops,am_demand,mid_demand,pm_demand,late_demand
+400,RTC Complex - Railway Stn - Gajuwaka,GJK,RTC|VSKP|GJK,520,270,560,175
+28K,Velampeta - RTC - Maddilapalem - Madhurawada - Kommadi,MDP,VLP|RTC|MDP|MDW|KMD,490,240,510,160
+900K,Railway Stn - RTC - MVP Colony - Rushikonda,MDP,VSKP|RTC|MVP|RSK,370,210,410,140
+60S,Velampeta - Railway Stn - Simhachalam,SIM,VLP|VSKP|SIM,330,230,350,120
+541,Maddilapalem - RTC Complex - Gajuwaka Express,GJK,MDP|RTC|GJK,310,145,340,95
+25G,Gajuwaka - Simhachalam - Kommadi Outer Ring,SIM,GJK|SIM|KMD,230,110,250,70
+10K,RTC - Maddilapalem - MVP - Rushikonda Coastal,MDP,RTC|MDP|MVP|RSK,195,130,245,90
