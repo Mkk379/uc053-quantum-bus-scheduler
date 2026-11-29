@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://uc053-quantum-bus-scheduler.onrender.com/api/$1"
+    }
+  ]
+}
