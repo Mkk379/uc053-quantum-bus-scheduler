@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 uc053.db
+*.db-shm
+*.db-wal
 frontend/node_modules/
 frontend/dist/
 .env
