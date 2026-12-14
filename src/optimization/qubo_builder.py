@@ -5,13 +5,13 @@ QUBO (Quadratic Unconstrained Binary Optimization) & Ising Hamiltonian Formulati
 Encodes the tightly coupled transit decisions:
   1. Route activation & discrete headway selection per time band: x_{r,b,l} in {0, 1}
   2. One-hot selection constraint per (route, time band)
-  3. Depot fleet capacity coupling constraint across corridors
-  4. Passenger coverage, service reliability, operating cost & MTW Act 1961 crew penalties
+  3. Coupled fleet capacity constraint across corridors
+  4. Passenger coverage, service reliability, operating cost (fuel, fixed fleet, deadhead, crew) & SLA penalties
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 import math
 import numpy as np
 
@@ -46,6 +46,9 @@ BENGALURU_NODES: Dict[str, dict] = {
     "RJR": {"id": "RJR", "name": "Rajajinagar / Jalahalli Corridor",          "type": "hub",      "lat": 13.0003, "lng": 77.5497},
 }
 
+# Primary festival / major central hubs across supported Indian cities
+FESTIVAL_HUBS: Set[str] = {"SIM", "KBS", "CMBT", "MGBS", "CSMT", "ISBT", "ESP"}
+
 TIME_BANDS: List[dict] = [
     {"id": 0, "name": "Morning Peak",    "short": "AM Peak", "window": "06:00-10:00", "start_min": 360,  "end_min": 600,  "hours": 4},
     {"id": 1, "name": "Midday Off-Peak", "short": "Midday",  "window": "10:00-16:00", "start_min": 600,  "end_min": 960,  "hours": 6},
@@ -53,7 +56,7 @@ TIME_BANDS: List[dict] = [
     {"id": 3, "name": "Late Evening",    "short": "Late",    "window": "20:00-23:00", "start_min": 1200, "end_min": 1380, "hours": 3},
 ]
 
-# Discrete headway levels encoded in QUBO (minutes; 0 = route suspended in that band)
+# Discrete headway levels encoded in QUBO (minutes)
 HEADWAY_LEVELS: List[int] = [6, 10, 15, 24]
 
 COST_RATES: Dict[str, float] = {
@@ -135,9 +138,13 @@ DEFAULT_ROUTES: List[dict] = [
 SCENARIOS: Dict[str, dict] = {
     "weekday":  {"label": "Standard Weekday",             "demand_mult": [1.0, 1.0, 1.0, 1.0],   "fleet_mult": 1.0, "sim_boost": 1.0},
     "surge":    {"label": "IT & Industrial Surge (+30%)", "demand_mult": [1.3, 1.1, 1.3, 1.1],   "fleet_mult": 1.0, "sim_boost": 1.0},
-    "festival": {"label": "Simhachalam Festival Rush",    "demand_mult": [1.15, 1.25, 1.15, 1.1],"fleet_mult": 1.0, "sim_boost": 1.65},
+    "festival": {"label": "Festival & Major Hub Rush",    "demand_mult": [1.15, 1.25, 1.15, 1.1],"fleet_mult": 1.0, "sim_boost": 1.65},
     "shortage": {"label": "Fleet Shortage (-20% Buses)",  "demand_mult": [1.05, 1.0, 1.05, 1.0], "fleet_mult": 0.8, "sim_boost": 1.0},
 }
+
+
+def has_festival_hub(stops: List[str]) -> bool:
+    return any(s in FESTIVAL_HUBS for s in stops)
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -224,20 +231,24 @@ def build_transit_qubo(
     # Precompute route physics
     route_cycles = []
     route_dists = []
+    route_dh = []
     for r in active_routes:
         dkm = float(r.get("custom_dist_km") or route_distance_km(r["stops"], nodes))
         one_way = round((dkm / COST_RATES["avg_speed_kmh"]) * 60.0)
         cycle = (one_way + COST_RATES["layover_min"]) * 2.0
         route_dists.append(dkm)
         route_cycles.append(cycle)
+        route_dh.append(deadhead_km(r["depot"], r["stops"][0], nodes))
 
     # 1. Linear Objective Terms (Coverage, Reliability, Operating Cost, SLA)
     buses_required: Dict[int, int] = {}
     for r_idx, r in enumerate(active_routes):
         dkm = route_dists[r_idx]
         cycle = route_cycles[r_idx]
+        dh_one = route_dh[r_idx]
+        is_fest = has_festival_hub(r["stops"])
         for b_idx, band in enumerate(TIME_BANDS):
-            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if "SIM" in r["stops"] else 1.0)
+            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if is_fest else 1.0)
             dem_hr = r["base_demand"][b_idx] * mult
             for l_idx, hw in enumerate(levels):
                 q = var_index[(r_idx, b_idx, l_idx)]
@@ -249,9 +260,14 @@ def build_transit_qubo(
                 buses = max(1, int(math.ceil(cycle / hw)))
                 buses_required[q] = buses
 
-                # Band fuel + crew cost proxy normalized
+                # Band fuel + crew + amortized fixed fleet & deadhead cost proxy normalized
                 band_rev_km = trips_hr * band["hours"] * dkm * 2.0
-                band_cost = band_rev_km * COST_RATES["fuel_per_km"] + buses * band["hours"] * COST_RATES["crew_reg_per_hr"]
+                band_cost = (
+                    band_rev_km * COST_RATES["fuel_per_km"]
+                    + buses * band["hours"] * COST_RATES["crew_reg_per_hr"]
+                    + buses * (COST_RATES["fixed_bus_per_day"] / len(TIME_BANDS))
+                    + buses * dh_one * 0.5 * COST_RATES["deadhead_per_km"]
+                )
                 norm_cost = band_cost / 50000.0
 
                 # SLA penalty if peak headway exceeds max_peak_headway
@@ -259,7 +275,7 @@ def build_transit_qubo(
                 if b_idx in (0, 2) and hw > max_peak_headway:
                     sla_pen = 2.8 * (hw - max_peak_headway) / 5.0
 
-                # Over-supply waste penalty when load < 0.40
+                # Over-supply waste penalty when load < 0.45
                 waste_pen = max(0.0, 0.45 - load) * 1.6
 
                 # Energy contribution (minimize)
@@ -284,11 +300,9 @@ def build_transit_qubo(
                     Q[qs[i], qs[j]] += 2.0 * lambda_onehot
 
     # 3. Coupled Fleet Budget Constraint per Time Band:
-    #    Penalize excess total buses across all routes in each time band:
     #    lambda_fleet * (sum_{r,l} buses_{r,l} x_{r,b,l} - target_fleet_b)^2
     lambda_fleet = 0.09
     for b_idx in range(len(TIME_BANDS)):
-        # Target fleet utilization is 94% of cap in peak, 55% in midday, 35% in late
         target_b = eff_fleet_cap * (0.94 if b_idx in (0, 2) else (0.55 if b_idx == 1 else 0.35))
         band_qs = [var_index[(r_idx, b_idx, l_idx)] for r_idx in range(len(active_routes)) for l_idx in range(n_levels)]
         offset += lambda_fleet * (target_b ** 2)
@@ -321,13 +335,28 @@ def build_transit_qubo(
     )
 
 
+def encode_headways_to_bitstring(routes: List[dict], qubo: QUBOProblem) -> np.ndarray:
+    """Projects a route headway schedule onto the nearest discrete QUBO one-hot bitstring for energy comparison."""
+    x = np.zeros(qubo.num_qubits, dtype=np.int32)
+    active_idx = 0
+    for r in routes:
+        if not r.get("active", True):
+            continue
+        hws = r.get("headways") or r.get("manual_headways") or [15, 14, 15, 16]
+        for b_idx in range(len(TIME_BANDS)):
+            hw = hws[b_idx] if b_idx < len(hws) else 15
+            l_idx = min(range(len(qubo.headway_levels)), key=lambda i: abs(qubo.headway_levels[i] - hw))
+            x[qubo.var_index[(active_idx, b_idx, l_idx)]] = 1
+        active_idx += 1
+    return x
+
+
 def qubo_to_ising(Q: np.ndarray, offset: float = 0.0) -> Tuple[np.ndarray, np.ndarray, float]:
     """
     Converts QUBO (x in {0, 1}^n) to Ising Hamiltonian (s in {-1, +1}^n) via x_i = (1 - s_i) / 2:
         H(s) = sum_i h_i s_i + sum_{i<j} J_{ij} s_i s_j + ising_offset
     """
     n = Q.shape[0]
-    Q_sym = 0.5 * (Q + Q.T)
     diag = np.diag(Q)
     upper = np.triu(Q, k=1)
 

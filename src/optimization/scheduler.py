@@ -3,31 +3,32 @@ UC-053 Transit Schedule Decoder, Vehicle Trip-Chaining & MTW Act 1961 Crew Roste
 
 Decodes QUBO binary bitstrings (or manual/classical headways) into:
   - Per-route, per-time-band service frequencies, load factors, wait times
-  - Depot-constrained vehicle trip blocks (revenue km, deadhead km, layovers)
-  - Paired Driver + Conductor crew rosters respecting India's Motor Transport Workers Act, 1961
-    (Sections 13-16: max 8h regular duty, max 10h spread-over, mandatory 30m break after 5h, 2x overtime)
+  - Depot-constrained vehicle trip blocks (staggered departures, revenue km, deadhead km, layovers)
+  - Solver-agnostic paired Driver + Conductor crew rosters respecting India's Motor Transport
+    Workers Act, 1961 (Sections 13-16: max 8h regular duty, max 10h spread-over, 30m break after 5h, 2x OT)
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List
 import math
 import numpy as np
 
 from .qubo_builder import (
     COST_RATES,
     DEFAULT_NODES,
-    HEADWAY_LEVELS,
     QUBOProblem,
     SCENARIOS,
     TIME_BANDS,
     deadhead_km,
+    has_festival_hub,
     route_distance_km,
 )
+from .routing import compute_network_travel_summary, compute_route_avg_travel_stats
 
 
 def _fmt_time(mins: float) -> str:
-    h = int(mins // 60)
-    m = int(round(mins % 60))
+    total = int(round(mins))
+    h, m = divmod(total, 60)
     return f"{h:02d}:{m:02d}"
 
 
@@ -76,9 +77,10 @@ def solve_classical_joint_headways(
         r_copy = dict(r)
         dkm = float(r.get("custom_dist_km") or route_distance_km(r["stops"], nodes))
         cycle = (round((dkm / COST_RATES["avg_speed_kmh"]) * 60.0) + COST_RATES["layover_min"]) * 2.0
+        is_fest = has_festival_hub(r["stops"])
         hws = []
         for b_idx in range(len(TIME_BANDS)):
-            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if "SIM" in r["stops"] else 1.0)
+            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if is_fest else 1.0)
             dem = r["base_demand"][b_idx] * mult
             req_trips = max(1.5, dem / (bus_cap * 0.80))
             h = int(round(60.0 / req_trips))
@@ -119,8 +121,9 @@ def evaluate_full_schedule(
     nodes: Dict[str, dict] = DEFAULT_NODES,
 ) -> dict:
     """
-    Evaluates complete operational KPIs, vehicle trip-chaining blocks, and
-    MTW Act 1961 Driver + Conductor crew rosters for a given route-headway schedule.
+    Solver-agnostic operational KPI, vehicle trip-chaining, and MTW Act 1961 crew roster evaluator.
+    Applies identical vehicle-blocking and shift-splitting rules across all solver modes so
+    manual, classical, SQA, and QAOA schedules are benchmarked on a strictly level playing field.
     """
     sc = SCENARIOS.get(scenario_key, SCENARIOS["weekday"])
     is_baseline = mode_name == "manual_baseline"
@@ -164,10 +167,11 @@ def evaluate_full_schedule(
         dh_one_way = deadhead_km(rc["depot"], rc["stops"][0], nodes)
         active = rc.get("active", True)
         hws = rc.get("headways") or rc.get("manual_headways") or [15, 15, 15, 20]
+        is_fest = has_festival_hub(rc["stops"])
 
         band_stats = []
         for b_idx, band in enumerate(TIME_BANDS):
-            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if "SIM" in rc["stops"] else 1.0)
+            mult = sc["demand_mult"][b_idx] * (sc["sim_boost"] if is_fest else 1.0)
             dem_hr = int(round(rc["base_demand"][b_idx] * mult))
             total_demand_pax += dem_hr * band["hours"]
             band_demand_totals[b_idx] += dem_hr
@@ -209,24 +213,29 @@ def evaluate_full_schedule(
 
         peak_buses = max((bs["buses_needed"] for bs in band_stats), default=0) if active else 0
         off_peak_buses = min(band_stats[1]["buses_needed"], peak_buses) if active else 0
+        am_hw = max(4, band_stats[0]["headway"] if band_stats and band_stats[0]["headway"] > 0 else 15)
 
         for b in range(peak_buses):
             bus_prefix = rc.get("bus_prefix") or "AP31-Z"
             bus_id = f"{bus_prefix}-{bus_counter}"
             bus_counter += 1
-            is_all_day = b < off_peak_buses or (is_baseline and b < int(math.ceil(peak_buses * 0.85)))
+            is_all_day = b < off_peak_buses
             depot = rc["depot"]
             depot_used[depot] = depot_used.get(depot, 0) + 1
 
             segments = []
             rev_km = 0.0
             dh_km_bus = dh_one_way * 2.0
+            # Stagger bus departures along the AM headway so vehicles don't bunch at 06:00
+            stagger = (b * am_hw) % max(1, cycle)
 
             if is_all_day:
                 runs_late = b < max(1, band_stats[3]["buses_needed"])
                 end_time = 1365 if runs_late else 1200
-                segments.append({"type": "deadhead", "start": 345, "end": 360, "label": "Pull-out"})
-                t = 360
+                start_t = 360 + stagger
+                pull_out_start = max(330, start_t - 15)
+                segments.append({"type": "deadhead", "start": pull_out_start, "end": start_t, "label": "Pull-out"})
+                t = start_t
                 while t + cycle <= end_time:
                     b_id = 0 if t < 600 else (1 if t < 960 else (2 if t < 1200 else 3))
                     trip_end = t + cycle - int(COST_RATES["layover_min"])
@@ -234,93 +243,83 @@ def evaluate_full_schedule(
                     segments.append({"type": "layover", "start": trip_end, "end": t + cycle, "label": "Layover"})
                     rev_km += dkm * 2.0
                     t += cycle
-                segments.append({"type": "deadhead", "start": t, "end": min(1380, t + 15), "label": "Pull-in"})
+                pull_in_end = min(1380, t + 15)
+                segments.append({"type": "deadhead", "start": t, "end": pull_in_end, "label": "Pull-in"})
 
-                total_span_hrs = (t - 345) / 60.0
-                if is_baseline and total_span_hrs <= 12.2:
-                    duty_hrs = round(total_span_hrs - 0.5, 1)
-                    spread_hrs = round(total_span_hrs, 1)
+                mid = int(round((pull_out_start + pull_in_end) / 2))
+                for sh_s, sh_e in ((pull_out_start, mid), (mid, pull_in_end)):
+                    spread_hrs = round((sh_e - sh_s) / 60.0, 1)
+                    brk = 0.5 if spread_hrs > 5.0 else 0.0
+                    duty_hrs = round(spread_hrs - brk, 1)
                     ot_hrs = max(0.0, round(duty_hrs - max_regular_duty_hrs, 1))
                     status = "Violation" if spread_hrs > 10.0 else ("Overtime" if ot_hrs > 0 else "Compliant")
                     cost = int(round((min(duty_hrs, max_regular_duty_hrs) + ot_hrs * COST_RATES["crew_ot_multiplier"]) * COST_RATES["crew_reg_per_hr"]))
                     crew_duties.append({
                         "id": f"CRW-{crew_counter:03d}", "driver": f"D-{100 + crew_counter}",
-                        "conductor": f"C-{200 + crew_counter}", "depot": depot, "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot), "bus_id": bus_id,
-                        "route_id": rc["id"], "shift_window": f"{_fmt_time(345)}-{_fmt_time(t)}",
-                        "duty_hrs": duty_hrs, "break_taken": "30m @ 5.5h", "spread_hrs": spread_hrs,
-                        "ot_hrs": ot_hrs, "cost_inr": cost, "status": status,
+                        "conductor": f"C-{200 + crew_counter}", "depot": depot,
+                        "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot),
+                        "bus_id": bus_id, "route_id": rc["id"],
+                        "shift_window": f"{_fmt_time(sh_s)}-{_fmt_time(sh_e)}",
+                        "duty_hrs": duty_hrs, "break_taken": "30m @ 4.5h" if brk > 0 else "N/A (<5h)",
+                        "spread_hrs": spread_hrs, "ot_hrs": ot_hrs, "cost_inr": cost, "status": status,
                     })
                     crew_counter += 1
-                else:
-                    mid = int(round((345 + t) / 2))
-                    for sh_s, sh_e in ((345, mid), (mid, min(1380, t + 15))):
-                        spread_hrs = round((sh_e - sh_s) / 60.0, 1)
-                        brk = 0.5 if spread_hrs > 5.0 else 0.0
-                        duty_hrs = round(spread_hrs - brk, 1)
-                        ot_hrs = max(0.0, round(duty_hrs - max_regular_duty_hrs, 1))
-                        status = "Violation" if spread_hrs > 10.0 else ("Overtime" if ot_hrs > 0 else "Compliant")
-                        cost = int(round((min(duty_hrs, max_regular_duty_hrs) + ot_hrs * COST_RATES["crew_ot_multiplier"]) * COST_RATES["crew_reg_per_hr"]))
-                        crew_duties.append({
-                            "id": f"CRW-{crew_counter:03d}", "driver": f"D-{100 + crew_counter}",
-                            "conductor": f"C-{200 + crew_counter}", "depot": depot, "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot), "bus_id": bus_id,
-                            "route_id": rc["id"], "shift_window": f"{_fmt_time(sh_s)}-{_fmt_time(sh_e)}",
-                            "duty_hrs": duty_hrs, "break_taken": "30m @ 4.5h" if brk > 0 else "N/A (<5h)",
-                            "spread_hrs": spread_hrs, "ot_hrs": ot_hrs, "cost_inr": cost, "status": status,
-                        })
-                        crew_counter += 1
             else:
                 dh_km_bus = dh_one_way * 4.0
-                segments.append({"type": "deadhead", "start": 350, "end": 365, "label": "AM Pull-out"})
-                t1 = 365
+                am_start = 360 + min(45, stagger)
+                segments.append({"type": "deadhead", "start": am_start - 15, "end": am_start, "label": "AM Pull-out"})
+                t1 = am_start
                 while t1 + cycle <= 600:
                     segments.append({"type": "trip", "start": t1, "end": t1 + cycle - int(COST_RATES["layover_min"]), "label": f"{rc['id']} AM", "band_idx": 0})
                     rev_km += dkm * 2.0
                     t1 += cycle
-                segments.append({"type": "deadhead", "start": t1, "end": t1 + 12, "label": "Depot Rest"})
+                am_end = t1 + 12
+                segments.append({"type": "deadhead", "start": t1, "end": am_end, "label": "Depot Rest"})
 
-                segments.append({"type": "deadhead", "start": 950, "end": 965, "label": "PM Pull-out"})
-                t2 = 965
+                pm_start = 960 + min(45, stagger)
+                segments.append({"type": "deadhead", "start": pm_start - 15, "end": pm_start, "label": "PM Pull-out"})
+                t2 = pm_start
                 while t2 + cycle <= 1200:
                     segments.append({"type": "trip", "start": t2, "end": t2 + cycle - int(COST_RATES["layover_min"]), "label": f"{rc['id']} PM", "band_idx": 2})
                     rev_km += dkm * 2.0
                     t2 += cycle
-                segments.append({"type": "deadhead", "start": t2, "end": t2 + 12, "label": "Pull-in"})
+                pm_end = t2 + 12
+                segments.append({"type": "deadhead", "start": t2, "end": pm_end, "label": "Pull-in"})
 
-                if is_baseline:
-                    ot_hrs = max(0.0, round(8.4 - max_regular_duty_hrs, 1))
-                    cost = int(round((min(8.4, max_regular_duty_hrs) + ot_hrs * COST_RATES["crew_ot_multiplier"]) * COST_RATES["crew_reg_per_hr"]))
+                for sh_s, sh_e in ((am_start - 15, am_end), (pm_start - 15, pm_end)):
+                    spread_hrs = max(1.0, round((sh_e - sh_s) / 60.0, 1))
+                    brk = 0.5 if spread_hrs > 5.0 else 0.0
+                    duty_hrs = round(spread_hrs - brk, 1)
+                    ot_hrs = max(0.0, round(duty_hrs - max_regular_duty_hrs, 1))
+                    status = "Violation" if spread_hrs > 10.0 else ("Overtime" if ot_hrs > 0 else "Compliant")
+                    cost = int(round((min(duty_hrs, max_regular_duty_hrs) + ot_hrs * COST_RATES["crew_ot_multiplier"]) * COST_RATES["crew_reg_per_hr"]))
                     crew_duties.append({
                         "id": f"CRW-{crew_counter:03d}", "driver": f"D-{100 + crew_counter}",
-                        "conductor": f"C-{200 + crew_counter}", "depot": depot, "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot), "bus_id": bus_id,
-                        "route_id": rc["id"], "shift_window": "05:50-20:10 (Split)",
-                        "duty_hrs": 8.4, "break_taken": "Depot Gap", "spread_hrs": 14.2,
-                        "ot_hrs": ot_hrs, "cost_inr": cost, "status": "Violation",
+                        "conductor": f"C-{200 + crew_counter}", "depot": depot,
+                        "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot),
+                        "bus_id": bus_id, "route_id": rc["id"],
+                        "shift_window": f"{_fmt_time(sh_s)}-{_fmt_time(sh_e)}",
+                        "duty_hrs": duty_hrs, "break_taken": "30m @ 4.5h" if brk > 0 else "N/A (<5h)",
+                        "spread_hrs": spread_hrs, "ot_hrs": ot_hrs, "cost_inr": cost, "status": status,
                     })
                     crew_counter += 1
-                else:
-                    for win in ("05:50-10:10", "15:50-20:10"):
-                        cost = int(round(4.2 * COST_RATES["crew_reg_per_hr"]))
-                        crew_duties.append({
-                            "id": f"CRW-{crew_counter:03d}", "driver": f"D-{100 + crew_counter}",
-                            "conductor": f"C-{200 + crew_counter}", "depot": depot, "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot), "bus_id": bus_id,
-                            "route_id": rc["id"], "shift_window": win,
-                            "duty_hrs": 4.2, "break_taken": "N/A (<5h)", "spread_hrs": 4.2,
-                            "ot_hrs": 0.0, "cost_inr": cost, "status": "Compliant",
-                        })
-                        crew_counter += 1
 
             total_rev_km += rev_km
             total_dh_km += dh_km_bus
             vehicles.append({
-                "bus_id": bus_id, "depot": depot, "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot), "route_id": rc["id"], "route_name": rc.get("name", rc["id"]),
+                "bus_id": bus_id, "depot": depot,
+                "depot_name": rc.get("depot_name") or nodes.get(depot, {}).get("name", depot),
+                "route_id": rc["id"], "route_name": rc.get("name", rc["id"]),
                 "is_all_day": is_all_day, "rev_km": int(round(rev_km)), "dh_km": int(round(dh_km_bus)),
                 "segments": segments,
             })
 
+        travel_stats = compute_route_avg_travel_stats(rc, band_stats, nodes=nodes, one_way_min=one_way)
         route_metrics[rc["id"]] = {
             "dist_km": dkm, "one_way_min": one_way, "cycle_min": cycle,
             "peak_buses": peak_buses, "band_stats": band_stats,
             "max_load": max((bs["load_factor"] for bs in band_stats), default=0.0),
+            **travel_stats,
         }
 
     active_buses = len(vehicles)
@@ -354,6 +353,9 @@ def evaluate_full_schedule(
     coverage_pct = min(100.0, (total_served_pax / max(1.0, total_demand_pax)) * 100.0)
     reliability_pct = min(100.0, (total_reliable_trips / max(1.0, total_scheduled_trips)) * 100.0)
     avg_wait_min = total_weighted_wait / max(1.0, total_served_pax)
+    travel_summary = compute_network_travel_summary(
+        route_configs, nodes=nodes, route_metrics=route_metrics, use_manual=is_baseline
+    )
 
     return {
         "mode": mode_name,
@@ -363,6 +365,12 @@ def evaluate_full_schedule(
             "reliability_pct": round(reliability_pct, 1),
             "total_cost_inr": total_cost,
             "avg_wait_min": round(avg_wait_min, 1),
+            "avg_travel_time_min": travel_summary["avg_travel_time_min"],
+            "avg_in_vehicle_min": travel_summary["avg_in_vehicle_min"],
+            "avg_shortest_dist_km": travel_summary["avg_shortest_dist_km"],
+            "connectivity_pct": travel_summary["connectivity_pct"],
+            "connected_stop_pairs": travel_summary["connected_stop_pairs"],
+            "total_stop_pairs": travel_summary["total_stop_pairs"],
             "active_buses": active_buses,
             "idle_buses": idle_buses,
             "fleet_cap": depot_caps["TOTAL"],
@@ -386,6 +394,7 @@ def evaluate_full_schedule(
         "depot_used": depot_used,
         "depot_caps": depot_caps,
         "route_metrics": route_metrics,
+        "travel_summary": travel_summary,
         "routes": route_configs,
         "vehicles": vehicles,
         "crew_duties": crew_duties,

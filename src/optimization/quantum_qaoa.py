@@ -8,10 +8,10 @@ Implements:
        and mixer unitary U_B(beta) = prod_j exp(-i beta X_j)
      - Optimizes variational parameters (gamma, beta) via COBYLA
      - Samples top bitstrings from exact quantum amplitudes |psi|^2
-  2. Sub-QUBO Decomposition (QAOA-in-the-Loop) to solve full city-scale
-     APSRTC QUBO matrices (N = 100+ qubits) by iteratively solving coupled
-     n <= 10-qubit sub-problems with exact QAOA circuits.
-  3. Optional Qiskit Aer backend hook when `qiskit` is installed locally.
+  2. Coupling-Aware Sub-QUBO Decomposition (QAOA-in-the-Loop) to solve full
+     city-scale QUBO matrices (N = 100+ qubits) by alternating:
+       - Inter-route same-band 8-qubit blocks (co-optimizing fleet budget couplings)
+       - Intra-route AM/PM & Midday/Late 8-qubit blocks (co-optimizing continuity couplings)
 """
 from __future__ import annotations
 
@@ -45,7 +45,6 @@ def _apply_rx_all(state: np.ndarray, beta: float, n_qubits: int) -> np.ndarray:
     s = -1j * np.sin(beta)
     psi = state.reshape([2] * n_qubits)
     for q in range(n_qubits):
-        # Swap axis q to front, apply 2x2 RX(2*beta) gate, swap back
         psi = np.moveaxis(psi, q, 0)
         p0 = psi[0].copy()
         p1 = psi[1].copy()
@@ -169,34 +168,72 @@ def _extract_subqubo(
     return Q_sub, float(off_sub)
 
 
+def _build_sweep_blocks(
+    qubo: QUBOProblem,
+    sweep: int,
+) -> List[List[int]]:
+    """
+    Constructs coupling-aware <=8-qubit sub-QUBO blocks:
+      - Even sweeps: pair two routes within the same time band (captures fleet budget couplings).
+      - Odd sweeps: pair (AM Peak, PM Peak) and (Midday, Late) within each route (captures continuity couplings).
+    """
+    n_levels = len(qubo.headway_levels)
+    route_indices = sorted({r_idx for (r_idx, _, _) in qubo.index_to_var})
+    band_indices = sorted({b_idx for (_, b_idx, _) in qubo.index_to_var})
+
+    def _group_vars(r_idx: int, b_idx: int) -> List[int]:
+        return [qubo.var_index[(r_idx, b_idx, l_idx)] for l_idx in range(n_levels)]
+
+    blocks: List[List[int]] = []
+    if sweep % 2 == 0 and len(route_indices) >= 2:
+        # Inter-route same-band pairs (with staggered shift on sweep >= 2 to mix route pairings)
+        shift = (sweep // 2) % len(route_indices)
+        ordered_routes = route_indices[shift:] + route_indices[:shift]
+        for b_idx in band_indices:
+            for i in range(0, len(ordered_routes), 2):
+                r1 = ordered_routes[i]
+                sub = _group_vars(r1, b_idx)
+                if i + 1 < len(ordered_routes):
+                    r2 = ordered_routes[i + 1]
+                    cand = sub + _group_vars(r2, b_idx)
+                    if len(cand) <= 10:
+                        sub = cand
+                blocks.append(sub)
+    else:
+        # Intra-route coupled peak (AM/PM) and off-peak (Midday/Late) pairs
+        band_pairs = [(0, 2), (1, 3)] if len(band_indices) == 4 else [(b,) for b in band_indices]
+        for r_idx in route_indices:
+            for pair in band_pairs:
+                sub: List[int] = []
+                for b_idx in pair:
+                    if (r_idx, b_idx, 0) in qubo.var_index:
+                        sub.extend(_group_vars(r_idx, b_idx))
+                if sub:
+                    blocks.append(sub if len(sub) <= 10 else sub[:n_levels])
+
+    return blocks
+
+
 def solve_qaoa_decomposed(
     qubo: QUBOProblem,
     p: int = 2,
     sweeps: int = 3,
 ) -> QAOAResult:
     """
-    Solves the full UC-053 transit QUBO via Hybrid Sub-QUBO QAOA Decomposition:
-    Each sweep iterates over coupled 2-band / 8-qubit blocks (two (route, band) one-hot groups)
-    and solves each induced 8-qubit sub-QUBO using an exact QAOA quantum circuit.
+    Solves the full UC-053 transit QUBO via Coupling-Aware Hybrid Sub-QUBO QAOA Decomposition:
+    Alternates inter-route same-band blocks (fleet coupling) and intra-route AM/PM blocks
+    (peak continuity coupling), solving each <=8-qubit sub-QUBO with an exact statevector QAOA circuit.
     """
     t0 = time.perf_counter()
     n_total = qubo.num_qubits
     n_levels = len(qubo.headway_levels)
 
-    # Check if Qiskit is installed (report backend cleanly)
     backend_name = "Exact Statevector QAOA (NumPy/SciPy)"
-    try:
-        import qiskit  # noqa: F401
-        backend_name = "Qiskit-Compatible Exact Statevector QAOA"
-    except ImportError:
-        pass
 
     # Initialize feasible one-hot bitstring (middle headway level = 15 min)
     x = np.zeros(n_total, dtype=np.int32)
-    groups: List[List[int]] = []
     for i in range(0, n_total, n_levels):
         grp = list(range(i, min(i + n_levels, n_total)))
-        groups.append(grp)
         x[grp[min(2, len(grp) - 1)]] = 1
 
     best_x = x.copy()
@@ -212,15 +249,11 @@ def solve_qaoa_decomposed(
     eff_sweeps = 1 if n_total > 128 else sweeps
     eff_maxiter = 18 if n_total > 128 else 30
 
-    # Pair adjacent groups -> 8-qubit coupled sub-QUBOs (256-dim exact statevector)
     for sweep in range(eff_sweeps):
-        for g_idx in range(0, len(groups), 2):
-            sub_vars = groups[g_idx] + (groups[g_idx + 1] if g_idx + 1 < len(groups) else [])
-            if len(sub_vars) > 10:
-                sub_vars = groups[g_idx]
-
+        blocks = _build_sweep_blocks(qubo, sweep)
+        for sub_vars in blocks:
             Q_sub, off_sub = _extract_subqubo(qubo.Q, qubo.offset, x, sub_vars)
-            sub_x, sub_e, gammas, betas, top_states = solve_subqubo_qaoa_exact(
+            sub_x, _, gammas, betas, top_states = solve_subqubo_qaoa_exact(
                 Q_sub, off_sub, p=p, maxiter=eff_maxiter
             )
 

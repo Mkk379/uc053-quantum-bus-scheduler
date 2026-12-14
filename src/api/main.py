@@ -1,34 +1,48 @@
 """
 UC-053 FastAPI Backend Server.
-Exposes REST APIs for APSRTC transit network management, CSV/JSON/GeoJSON import,
+Exposes REST APIs for transit network management, CSV/JSON/GeoJSON import,
 Quantum Optimization (QAOA Statevector + Path-Integral SQA + Classical Joint + Manual Baseline),
 SQLite run history, and CSV/JSON schedule exports.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from datetime import datetime
 from io import StringIO
 from typing import Dict, List, Optional
+import base64
 import csv
+import hashlib
+import hmac
 import json
+import os
 import time
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.db.database import (
+    get_latest_optimization_run,
     get_optimization_run,
     init_db,
     list_optimization_runs,
+    load_fare_config,
     load_network_routes,
+    save_fare_config,
     save_network_routes,
     save_optimization_run,
 )
-from src.optimization.cities import CITY_CATALOG, detect_city_from_text, get_city_bundle, list_supported_cities, map_place_to_city_node
+from src.optimization.cities import (
+    CITY_CATALOG,
+    detect_city_from_text,
+    get_city_bundle,
+    list_supported_cities,
+    map_place_to_city_node,
+)
 from src.optimization import (
     DEFAULT_NODES,
-    BENGALURU_NODES,
     DEFAULT_ROUTES,
     HEADWAY_LEVELS,
     SCENARIOS,
@@ -36,33 +50,115 @@ from src.optimization import (
     build_transit_qubo,
     decode_qubo_to_headways,
     evaluate_full_schedule,
+    evaluate_qubo_energy,
+    find_shortest_transit_routes,
     solve_classical_joint_headways,
     solve_qaoa_decomposed,
     solve_sqa_pimc,
+    build_commuter_routes_directory,
+    build_commuter_stop_arrivals,
+    find_nearest_bus_stops,
+    plan_commuter_trip,
 )
+from src.optimization.commuter import band_idx_for_minute, format_clock_12h
+from src.optimization.qubo_builder import encode_headways_to_bitstring
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB upload cap
+
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "https://uc053-quantum-bus-scheduler.vercel.app",
+]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    if load_network_routes() is None:
+        save_network_routes(DEFAULT_ROUTES)
+    yield
+
 
 app = FastAPI(
     title="UC-053 APSRTC Quantum Bus Scheduling API",
-    version="1.0.0",
+    version="1.1.0",
     description="Joint route selection, time-band frequency optimization, vehicle chaining, and MTW Act 1961 crew rostering using QUBO/QAOA and Simulated Quantum Annealing.",
+    lifespan=lifespan,
 )
+
+_env_origins = os.getenv("ALLOWED_ORIGINS", "")
+allowed_origins = [o.strip() for o in _env_origins.split(",") if o.strip()] or DEFAULT_CORS_ORIGINS
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept", "Authorization"],
 )
+
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "quantum2026")
+_ADMIN_SECRET = os.getenv("ADMIN_TOKEN_SECRET", "uc053-transit-admin-signing-key-2026").encode("utf-8")
+ADMIN_TOKEN_TTL_SEC = 12 * 3600
+
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(s: str) -> bytes:
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+def _issue_admin_token(username: str) -> str:
+    payload = json.dumps(
+        {"sub": username, "role": "admin", "exp": int(time.time()) + ADMIN_TOKEN_TTL_SEC},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    p_b64 = _b64u_encode(payload)
+    sig = hmac.new(_ADMIN_SECRET, p_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{p_b64}.{_b64u_encode(sig)}"
+
+
+def _verify_admin_token(token: str) -> dict:
+    try:
+        parts = token.split(".")
+        if len(parts) != 2:
+            raise ValueError("Malformed token")
+        p_b64, s_b64 = parts
+        expected_sig = hmac.new(_ADMIN_SECRET, p_b64.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(expected_sig, _b64u_decode(s_b64)):
+            raise ValueError("Invalid signature")
+        payload = json.loads(_b64u_decode(p_b64).decode("utf-8"))
+        if payload.get("role") != "admin" or int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("Token expired")
+        return payload
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=f"Admin authentication required: {exc}")
+
+
+def require_admin(authorization: Optional[str] = Header(None)) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Admin Bearer token required.")
+    token = authorization.split(" ", 1)[1].strip()
+    return _verify_admin_token(token)
+
+
+import pydantic as _pydantic
+_LIST_MIN_KEY = "min_length" if int(_pydantic.__version__.split(".")[0]) >= 2 else "min_items"
+_LIST_MAX_KEY = "max_length" if int(_pydantic.__version__.split(".")[0]) >= 2 else "max_items"
 
 
 class RouteInput(BaseModel):
     id: str = Field(..., min_length=1, max_length=24)
     name: str = Field(..., min_length=2, max_length=160)
     depot: str = Field("MDP")
-    stops: List[str] = Field(..., min_items=2)
+    stops: List[str] = Field(..., **{_LIST_MIN_KEY: 2})
     active: bool = True
-    base_demand: List[int] = Field(..., min_items=4, max_items=4)
+    base_demand: List[int] = Field(..., **{_LIST_MIN_KEY: 4, _LIST_MAX_KEY: 4})
     manual_headways: Optional[List[int]] = None
     headways: Optional[List[int]] = None
 
@@ -82,12 +178,37 @@ class OptimizeRequest(BaseModel):
     routes: Optional[List[dict]] = None
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
-    if load_network_routes() is None:
-        save_network_routes(DEFAULT_ROUTES)
+class ShortestRouteRequest(BaseModel):
+    origin: str = Field(..., min_length=1, max_length=32)
+    destination: str = Field(..., min_length=1, max_length=32)
+    band_idx: int = Field(0, ge=0, le=3)
+    optimize_for: str = Field("fastest", description="fastest | shortest | fewest_transfers")
+    routes: Optional[List[dict]] = None
+    route_metrics: Optional[Dict[str, dict]] = None
 
+
+class AdminLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class FareConfigRequest(BaseModel):
+    base_fare_inr: float = Field(10.0, ge=2.0, le=100.0)
+    base_km: float = Field(2.0, ge=0.5, le=10.0)
+    per_km_inr: float = Field(1.6, ge=0.5, le=20.0)
+    min_fare_inr: float = Field(10.0, ge=2.0, le=100.0)
+    max_fare_inr: float = Field(50.0, ge=10.0, le=300.0)
+    express_multiplier: float = Field(1.35, ge=1.0, le=3.0)
+    transfer_discount_pct: float = Field(10.0, ge=0.0, le=40.0)
+
+
+class CommuterTripRequest(BaseModel):
+    origin: str = Field(..., min_length=1, max_length=32)
+    destination: str = Field(..., min_length=1, max_length=32)
+    minute_of_day: Optional[int] = Field(None, ge=0, le=1439)
+    optimize_for: str = Field("fastest", description="fastest | shortest | fewest_transfers")
+    user_lat: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    user_lng: Optional[float] = Field(None, ge=-180.0, le=180.0)
 
 
 def _select_active_nodes(routes: List[dict]) -> Dict[str, dict]:
@@ -108,6 +229,7 @@ def _select_active_nodes(routes: List[dict]) -> Dict[str, dict]:
                 return meta["nodes"]
     return DEFAULT_NODES
 
+
 def _select_active_city(routes: List[dict]) -> dict:
     for r in routes:
         ck = r.get("city")
@@ -119,6 +241,7 @@ def _select_active_city(routes: List[dict]) -> dict:
             if dep in meta["nodes"]:
                 return {"key": ck, "label": meta["label"]}
     return {"key": "visakhapatnam", "label": CITY_CATALOG["visakhapatnam"]["label"]}
+
 
 @app.get("/api/v1/health")
 def health_check() -> dict:
@@ -168,8 +291,10 @@ def reset_network() -> dict:
 @app.post("/api/v1/network/routes")
 def add_or_update_route(route: RouteInput) -> dict:
     routes = load_network_routes() or list(DEFAULT_ROUTES)
-    depot = route.depot if route.depot in DEFAULT_NODES else "MDP"
-    stops = [s for s in route.stops if s in DEFAULT_NODES]
+    active_nodes = _select_active_nodes(routes)
+    default_dep = next((k for k, n in active_nodes.items() if n.get("type") == "depot"), next(iter(active_nodes)))
+    depot = route.depot if route.depot in active_nodes else default_dep
+    stops = [s for s in route.stops if s in active_nodes]
     if len(stops) < 2:
         raise HTTPException(status_code=400, detail="Route must contain at least 2 valid node IDs.")
 
@@ -411,15 +536,62 @@ def _parse_uploaded_routes(filename: str, raw_text: str) -> List[dict]:
 @app.post("/api/v1/network/upload")
 async def upload_network_file(file: UploadFile = File(...)) -> dict:
     try:
-        content = (await file.read()).decode("utf-8-sig")
+        raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds the 5 MB limit.")
+        content = raw_bytes.decode("utf-8-sig")
         routes = _parse_uploaded_routes(file.filename or "upload.csv", content)
         if not routes:
             raise ValueError("No valid routes extracted from uploaded file.")
         save_network_routes(routes)
         c_info = _select_active_city(routes)
-        return {"status": "uploaded", "filename": file.filename, "count": len(routes), "city": c_info["key"], "city_label": c_info["label"], "nodes": _select_active_nodes(routes), "routes": routes}
+        return {
+            "status": "uploaded",
+            "filename": file.filename,
+            "count": len(routes),
+            "city": c_info["key"],
+            "city_label": c_info["label"],
+            "nodes": _select_active_nodes(routes),
+            "routes": routes,
+        }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to parse network file: {exc}")
+
+
+@app.post("/api/v1/network/shortest-route")
+def query_shortest_route(req: ShortestRouteRequest) -> dict:
+    routes = req.routes if req.routes else (load_network_routes() or list(DEFAULT_ROUTES))
+    active_nodes = _select_active_nodes(routes)
+    return find_shortest_transit_routes(
+        origin=req.origin.strip(),
+        destination=req.destination.strip(),
+        routes=routes,
+        nodes=active_nodes,
+        band_idx=req.band_idx,
+        optimize_for=req.optimize_for,
+        route_metrics=req.route_metrics,
+    )
+
+
+@app.get("/api/v1/network/shortest-route")
+def get_shortest_route(
+    origin: str,
+    destination: str,
+    band_idx: int = 0,
+    optimize_for: str = "fastest",
+) -> dict:
+    routes = load_network_routes() or list(DEFAULT_ROUTES)
+    active_nodes = _select_active_nodes(routes)
+    return find_shortest_transit_routes(
+        origin=origin.strip(),
+        destination=destination.strip(),
+        routes=routes,
+        nodes=active_nodes,
+        band_idx=max(0, min(3, band_idx)),
+        optimize_for=optimize_for,
+    )
 
 
 @app.post("/api/v1/optimize")
@@ -445,7 +617,7 @@ def run_optimization(req: OptimizeRequest) -> dict:
         nodes=active_nodes,
     )
 
-    # Build QUBO matrix for all quantum modes & reporting
+    # Build QUBO matrix for all modes & reporting
     qubo = build_transit_qubo(
         routes=routes,
         scenario_key=req.scenario,
@@ -471,18 +643,25 @@ def run_optimization(req: OptimizeRequest) -> dict:
     if req.solver_mode == "manual_baseline":
         t0 = time.perf_counter()
         active_eval = baseline_eval
-        convergence = [{"iter": i, "energy": 0.0, "current": 0.0} for i in range(1, 21)]
+        base_e = round(evaluate_qubo_energy(qubo.Q, encode_headways_to_bitstring(baseline_configs, qubo), qubo.offset), 3)
+        convergence = [
+            {"iter": 0, "energy": base_e, "current": base_e},
+            {"iter": 1, "energy": base_e, "current": base_e},
+        ]
         runtime_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         quantum_meta["backend_used"] = "Stage-by-Stage Manual Heuristic"
+        quantum_meta["best_qubo_energy"] = base_e
 
     elif req.solver_mode == "classical_joint":
         t0 = time.perf_counter()
+        base_e = round(evaluate_qubo_energy(qubo.Q, encode_headways_to_bitstring(baseline_configs, qubo), qubo.offset), 3)
         cls_configs = solve_classical_joint_headways(
             routes=routes,
             scenario_key=req.scenario,
             fleet_cap=req.fleet_cap,
             bus_cap=req.bus_cap,
             max_peak_headway=req.max_peak_headway,
+            nodes=active_nodes,
         )
         active_eval = evaluate_full_schedule(
             cls_configs,
@@ -491,10 +670,16 @@ def run_optimization(req: OptimizeRequest) -> dict:
             fleet_cap=req.fleet_cap,
             bus_cap=req.bus_cap,
             max_regular_duty_hrs=req.max_regular_duty_hrs,
+            nodes=active_nodes,
         )
+        cls_e = round(evaluate_qubo_energy(qubo.Q, encode_headways_to_bitstring(cls_configs, qubo), qubo.offset), 3)
         runtime_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        convergence = [{"iter": i, "energy": round(100.0 / (1 + 0.15 * i), 2), "current": round(100.0 / (1 + 0.15 * i), 2)} for i in range(1, 31)]
+        convergence = [
+            {"iter": 0, "energy": base_e, "current": base_e},
+            {"iter": 1, "energy": min(base_e, cls_e), "current": cls_e},
+        ]
         quantum_meta["backend_used"] = "Joint Classical Heuristic"
+        quantum_meta["best_qubo_energy"] = cls_e
 
     elif req.solver_mode == "sqa_pimc":
         sqa_res = solve_sqa_pimc(qubo, trotter_slices=req.sqa_trotter_slices, sweeps=110)
@@ -506,6 +691,7 @@ def run_optimization(req: OptimizeRequest) -> dict:
             fleet_cap=req.fleet_cap,
             bus_cap=req.bus_cap,
             max_regular_duty_hrs=req.max_regular_duty_hrs,
+            nodes=active_nodes,
         )
         convergence = sqa_res.convergence
         runtime_ms = sqa_res.runtime_ms
@@ -516,7 +702,7 @@ def run_optimization(req: OptimizeRequest) -> dict:
         })
 
     else:
-        # Default: Quantum Approximate Optimization Algorithm (QAOA) with Sub-QUBO decomposition
+        # Default: Quantum Approximate Optimization Algorithm (QAOA) with Coupling-Aware Sub-QUBO Decomposition
         qaoa_res = solve_qaoa_decomposed(qubo, p=req.qaoa_depth_p, sweeps=2)
         decoded = decode_qubo_to_headways(routes, qubo, qaoa_res.best_bitstring)
         active_eval = evaluate_full_schedule(
@@ -526,6 +712,7 @@ def run_optimization(req: OptimizeRequest) -> dict:
             fleet_cap=req.fleet_cap,
             bus_cap=req.bus_cap,
             max_regular_duty_hrs=req.max_regular_duty_hrs,
+            nodes=active_nodes,
         )
         convergence = qaoa_res.convergence
         runtime_ms = qaoa_res.runtime_ms
@@ -595,3 +782,217 @@ def export_run_artifact(run_id: int, kind: str):
         return PlainTextResponse(out.getvalue(), media_type="text/csv")
 
     raise HTTPException(status_code=400, detail="Export kind must be 'vehicles' or 'crew'.")
+
+
+def _current_minute_of_day(minute_of_day: Optional[int]) -> int:
+    if minute_of_day is not None:
+        return max(0, min(1439, int(minute_of_day)))
+    now = datetime.now()
+    return now.hour * 60 + now.minute
+
+
+def _get_published_schedule() -> dict:
+    """
+    Returns the active schedule matching the current network_state routes.
+    If no optimization run exists yet (or network changed since the last run),
+    runs a fast QAOA optimization so commuters always see live consistent schedules.
+    """
+    active_routes = load_network_routes() or list(DEFAULT_ROUTES)
+    active_ids = [r["id"] for r in active_routes]
+    latest = get_latest_optimization_run()
+    if latest and isinstance(latest.get("payload"), dict):
+        payload = latest["payload"]
+        run_ids = [r.get("id") for r in (payload.get("routes") or [])]
+        if run_ids == active_ids:
+            return {
+                "routes": payload["routes"],
+                "route_metrics": payload.get("route_metrics") or {},
+                "nodes": payload.get("nodes") or _select_active_nodes(active_routes),
+                "city": payload.get("city") or _select_active_city(active_routes)["key"],
+                "city_label": payload.get("city_label") or _select_active_city(active_routes)["label"],
+                "updated_at": latest.get("created_at"),
+                "recommended_pair": (payload.get("travel_summary") or {}).get("recommended_pair"),
+            }
+
+    generated = run_optimization(OptimizeRequest(solver_mode="qubo_qaoa", scenario="weekday", qaoa_depth_p=1))
+    return {
+        "routes": generated["routes"],
+        "route_metrics": generated.get("route_metrics") or {},
+        "nodes": generated.get("nodes") or _select_active_nodes(active_routes),
+        "city": generated.get("city") or _select_active_city(active_routes)["key"],
+        "city_label": generated.get("city_label") or _select_active_city(active_routes)["label"],
+        "updated_at": datetime.now().isoformat(),
+        "recommended_pair": (generated.get("travel_summary") or {}).get("recommended_pair"),
+    }
+
+
+# ==============================================================================
+# ADMIN AUTHENTICATION & PROTECTED TECHNICAL / QUANTUM ALGORITHM ENDPOINTS
+# ==============================================================================
+
+@app.post("/api/v1/admin/login")
+def admin_login(req: AdminLoginRequest) -> dict:
+    u_ok = hmac.compare_digest(req.username.strip(), ADMIN_USERNAME)
+    p_ok = hmac.compare_digest(req.password, ADMIN_PASSWORD)
+    if not (u_ok and p_ok):
+        raise HTTPException(status_code=401, detail="Invalid Admin username or password.")
+    token = _issue_admin_token(ADMIN_USERNAME)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "username": ADMIN_USERNAME,
+        "role": "admin",
+        "expires_in_sec": ADMIN_TOKEN_TTL_SEC,
+    }
+
+
+@app.get("/api/v1/admin/session")
+def admin_session(admin: dict = Depends(require_admin)) -> dict:
+    return {"authenticated": True, "username": admin["sub"], "role": admin["role"]}
+
+
+@app.get("/api/v1/admin/fare-config")
+def get_admin_fare_config(_admin: dict = Depends(require_admin)) -> dict:
+    return {"fare_config": load_fare_config()}
+
+
+@app.post("/api/v1/admin/fare-config")
+def update_admin_fare_config(req: FareConfigRequest, _admin: dict = Depends(require_admin)) -> dict:
+    saved = save_fare_config(req.model_dump() if hasattr(req, "model_dump") else req.dict())
+    return {"status": "saved", "fare_config": saved}
+
+
+@app.post("/api/v1/admin/optimize")
+def admin_run_optimization(req: OptimizeRequest, _admin: dict = Depends(require_admin)) -> dict:
+    return run_optimization(req)
+
+
+@app.post("/api/v1/admin/network/city/{city_key}")
+def admin_switch_city(city_key: str, _admin: dict = Depends(require_admin)) -> dict:
+    return switch_city_network(city_key)
+
+
+@app.post("/api/v1/admin/network/reset")
+def admin_reset_network(_admin: dict = Depends(require_admin)) -> dict:
+    return reset_network()
+
+
+@app.post("/api/v1/admin/network/routes")
+def admin_save_route(route: RouteInput, _admin: dict = Depends(require_admin)) -> dict:
+    return add_or_update_route(route)
+
+
+@app.post("/api/v1/admin/network/upload")
+async def admin_upload_network(file: UploadFile = File(...), _admin: dict = Depends(require_admin)) -> dict:
+    return await upload_network_file(file)
+
+
+# ==============================================================================
+# COMMUTER (USER) READ-ONLY ENDPOINTS — CHENNAI ONE / TUMMOC EXPERIENCE
+# ==============================================================================
+
+@app.get("/api/v1/commuter/feed")
+def get_commuter_feed(minute_of_day: Optional[int] = None) -> dict:
+    """Read-only commuter snapshot: active stops, bus routes, timings & ticket costs."""
+    q_min = _current_minute_of_day(minute_of_day)
+    sched = _get_published_schedule()
+    fare_cfg = load_fare_config()
+    band_idx, is_operating_now, _ = band_idx_for_minute(q_min)
+
+    routes_dir = build_commuter_routes_directory(
+        routes=sched["routes"],
+        nodes=sched["nodes"],
+        route_metrics=sched["route_metrics"],
+        query_min=q_min,
+        fare_config=fare_cfg,
+    )
+
+    # Clean passenger-facing route shapes for the map (no internal demand/manual headways)
+    commuter_routes = []
+    for r in sched["routes"]:
+        if not r.get("active", True):
+            continue
+        commuter_routes.append({
+            "id": r["id"],
+            "name": r["name"],
+            "stops": r["stops"],
+            "active": True,
+            "headways": r.get("headways") or r.get("manual_headways") or [15, 14, 15, 16],
+        })
+
+    return {
+        "city": sched["city"],
+        "city_label": sched["city_label"],
+        "nodes": sched["nodes"],
+        "routes": commuter_routes,
+        "route_metrics": sched["route_metrics"],
+        "routes_directory": routes_dir,
+        "fare_config": fare_cfg,
+        "time_bands": TIME_BANDS,
+        "band_idx": band_idx,
+        "band_label": TIME_BANDS[band_idx]["name"],
+        "query_minute": q_min,
+        "query_clock": format_clock_12h(q_min),
+        "is_operating_now": is_operating_now,
+        "recommended_pair": sched.get("recommended_pair"),
+        "updated_at": sched.get("updated_at"),
+    }
+
+
+@app.get("/api/v1/commuter/stop-arrivals")
+def get_commuter_stop_arrivals(stop_id: str, minute_of_day: Optional[int] = None) -> dict:
+    """Lists all buses passing through a stop, arrival clock times, and ticket fares."""
+    q_min = _current_minute_of_day(minute_of_day)
+    sched = _get_published_schedule()
+    fare_cfg = load_fare_config()
+    return build_commuter_stop_arrivals(
+        stop_id=stop_id.strip(),
+        routes=sched["routes"],
+        nodes=sched["nodes"],
+        route_metrics=sched["route_metrics"],
+        query_min=q_min,
+        fare_config=fare_cfg,
+    )
+
+
+@app.get("/api/v1/commuter/nearest-stop")
+def get_commuter_nearest_stop(
+    lat: float,
+    lng: float,
+    minute_of_day: Optional[int] = None,
+    limit: int = 5,
+) -> dict:
+    """Finds nearest bus stops from GPS coordinates with walking times, buses, and Google Maps links."""
+    q_min = _current_minute_of_day(minute_of_day)
+    sched = _get_published_schedule()
+    fare_cfg = load_fare_config()
+    return find_nearest_bus_stops(
+        lat=lat,
+        lng=lng,
+        routes=sched["routes"],
+        nodes=sched["nodes"],
+        route_metrics=sched["route_metrics"],
+        query_min=q_min,
+        fare_config=fare_cfg,
+        limit=max(1, min(10, limit)),
+    )
+
+
+@app.post("/api/v1/commuter/trip-plan")
+def post_commuter_trip_plan(req: CommuterTripRequest) -> dict:
+    """Computes commuter journey options with exact stop ETAs and average ticket costs."""
+    q_min = _current_minute_of_day(req.minute_of_day)
+    sched = _get_published_schedule()
+    fare_cfg = load_fare_config()
+    return plan_commuter_trip(
+        origin=req.origin.strip(),
+        destination=req.destination.strip(),
+        routes=sched["routes"],
+        nodes=sched["nodes"],
+        route_metrics=sched["route_metrics"],
+        query_min=q_min,
+        optimize_for=req.optimize_for,
+        fare_config=fare_cfg,
+        user_lat=req.user_lat,
+        user_lng=req.user_lng,
+    )
